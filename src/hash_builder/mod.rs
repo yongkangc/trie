@@ -348,10 +348,10 @@ impl<K: AsRef<AddedRemovedKeys>> HashBuilder<K> {
 
             // Insert branch nodes in the stack
             if !succeeding.is_empty() || preceding_exists {
+                // Store branch node first (before push_branch_node modifies the stack)
+                self.store_branch_node(&current, len);
                 // Pushes the corresponding branch node to the stack
-                let children = self.push_branch_node(&current, len);
-                // Need to store the branch node in an efficient format outside of the hash builder
-                self.store_branch_node(&current, len, children);
+                self.push_branch_node(&current, len);
             }
 
             self.state_masks.resize(len, TrieMask::default());
@@ -380,18 +380,10 @@ impl<K: AsRef<AddedRemovedKeys>> HashBuilder<K> {
     /// from the state mask and existing stack state, and store its RLP to the top of the stack,
     /// after popping all the relevant elements from the stack.
     ///
-    /// Returns the hashes of the children of the branch node, only if `updated_branch_nodes` is
-    /// enabled.
-    fn push_branch_node(&mut self, current: &Nibbles, len: usize) -> Vec<B256> {
+    /// Note: `store_branch_node` must be called BEFORE this function to access the stack state.
+    fn push_branch_node(&mut self, current: &Nibbles, len: usize) {
         let state_mask = self.state_masks[len];
-        let hash_mask = self.hash_masks[len];
         let branch_node = BranchNodeRef::new(&self.stack, state_mask);
-        // Avoid calculating this value if it's not needed.
-        let children = if self.updated_branch_nodes.is_some() {
-            branch_node.child_hashes(hash_mask).collect()
-        } else {
-            vec![]
-        };
 
         self.rlp_buf.clear();
         let rlp = branch_node.rlp(&mut self.rlp_buf);
@@ -419,14 +411,15 @@ impl<K: AsRef<AddedRemovedKeys>> HashBuilder<K> {
         self.stack.resize_with(first_child_idx, Default::default);
 
         self.stack.push(rlp);
-        children
     }
 
     /// Given the current nibble prefix and the highest common prefix length, proceeds
     /// to update the masks for the next level and store the branch node and the
     /// masks in the database. We will use that when consuming the intermediate nodes
     /// from the database to efficiently build the trie.
-    fn store_branch_node(&mut self, current: &Nibbles, len: usize, children: Vec<B256>) {
+    ///
+    /// Note: Must be called BEFORE `push_branch_node` to access the current stack state.
+    fn store_branch_node(&mut self, current: &Nibbles, len: usize) {
         if len > 0 {
             let parent_index = len - 1;
             self.hash_masks[parent_index] |=
@@ -441,15 +434,21 @@ impl<K: AsRef<AddedRemovedKeys>> HashBuilder<K> {
                     TrieMask::from_nibble(current.get_unchecked(parent_index));
             }
 
-            #[allow(clippy::unnecessary_unwrap)] // False positive due to `self.current_root()`.
             if self.updated_branch_nodes.is_some() {
+                let state_mask = self.state_masks[len];
+                let hash_mask = self.hash_masks[len];
+                let branch_node = BranchNodeRef::new(&self.stack, state_mask);
+                // Only collect children when actually needed
+                let children: Vec<B256> = branch_node.child_hashes(hash_mask).collect();
+
                 let common_prefix = current.slice(..len);
+                let root_hash = (len == 0).then(|| self.current_root());
                 let node = BranchNodeCompact::new(
-                    self.state_masks[len],
+                    state_mask,
                     self.tree_masks[len],
-                    self.hash_masks[len],
+                    hash_mask,
                     children,
-                    (len == 0).then(|| self.current_root()),
+                    root_hash,
                 );
                 self.updated_branch_nodes.as_mut().unwrap().insert(common_prefix, node);
             }
